@@ -442,7 +442,7 @@ async function initDownloads() {
       return;
     }
   }
-  const label = total >= 1000 ? `${(Math.floor(total / 100) * 100).toLocaleString("en-US")}+` : String(total);
+  const label = total >= 1000 ? `${Math.floor(total / 100) / 10}k+` : String(total);
   for (const slot of slots) {
     slot.textContent = label;
     slot.closest("a")?.setAttribute("aria-label", `HQFlow on npm: ${label} downloads`);
