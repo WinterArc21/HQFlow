@@ -7,12 +7,11 @@ import type { ReactNode } from "react";
 import type { Workflow } from "@schema/workflow";
 import type { SourceStatus, WorkflowRecord } from "../../api/types";
 import { usePrefersReducedMotion } from "../../lib/usePrefersReducedMotion";
-import { layoutCardSize, useCodeHQStore } from "../../store/useCodeHQStore";
+import { useCodeHQStore } from "../../store/useCodeHQStore";
 import { buildFlowEdges, buildFlowNodes, chooseViewHandles, restoreGeneratedNodePositions, splitSharedSides } from "./buildFlowElements";
 import { CanvasLegend, legendRows } from "./CanvasLegend";
 import { CanvasDockControls } from "./CanvasDockControls";
 import { CanvasHeader, CanvasTitle } from "./CanvasHeader";
-import { CanvasOverflowIndicator } from "./CanvasOverflowIndicator";
 import { StepCardLayer } from "./StepCardLayer";
 import { EdgeMarkers } from "./edges/EdgeMarkers";
 import { WorkflowEdge } from "./edges/WorkflowEdge";
@@ -29,7 +28,7 @@ import { ExportDialog } from "./ExportDialog";
 import { useCanvasLayoutPersistence } from "./useCanvasLayoutPersistence";
 import { useCanvasFit } from "./useCanvasFit";
 import { useCanvasKeyboardNav } from "./useCanvasKeyboardNav";
-import { AgentCursor, BuildToast } from "./live/AgentCursor";
+import { AgentCursor } from "./live/AgentCursor";
 import { useLiveBuild } from "./live/useLiveBuild";
 import type { FitInsets } from "./fitViewport";
 import styles from "./WorkflowCanvas.module.css";
@@ -59,13 +58,12 @@ const EDGE_TYPES = { workflow: WorkflowEdge };
  * Hands the canvas's title and controls to an outer shell instead of the built-in title strip:
  * the title renders into `titleTarget`, the controls into `controlsTarget` (both through portals,
  * so they keep this canvas's React Flow context) with the connection key in the controls' menu,
- * fitting keeps `fitInsets` clear, and cues near the bottom stay above `dockClearance`. `onCanvasMove` hears when the
+ * fitting keeps `fitInsets` clear. `onCanvasMove` hears when the
  * reader starts and stops panning, zooming or dragging.
  */
 export interface CanvasChrome {
   titleTarget: HTMLElement | null;
   controlsTarget: HTMLElement | null;
-  dockClearance: number;
   onCanvasMove: (moving: boolean) => void;
   fitInsets: FitInsets;
 }
@@ -124,17 +122,9 @@ function WorkflowCanvasInner({
   const workflowRevision = useMemo(() => JSON.stringify(workflow), [workflow]);
 
   const theme = useCodeHQStore((state) => state.theme);
-  const storedLayout = useCodeHQStore((state) => state.canvasLayouts[canvasId]);
-  const cardSize = useCodeHQStore((state) => state.cardSize);
-  const matchCardSize = useCodeHQStore((state) => state.matchCardSize);
-  // Positions dragged in another card format would overlap at this size: ignore them until
-  // `matchCardSize` below has set them aside and restored this format's own.
-  const canvasLayout = storedLayout !== undefined && layoutCardSize(storedLayout) !== cardSize
-    ? { ...storedLayout, nodePositions: {}, edgeBends: {} }
-    : storedLayout;
+  const canvasLayout = useCodeHQStore((state) => state.canvasLayouts[canvasId]);
   const resetLayout = useCodeHQStore((state) => state.resetLayout);
   const saveNodePosition = useCodeHQStore((state) => state.saveNodePosition);
-  const saveEdgeBend = useCodeHQStore((state) => state.saveEdgeBend);
   const reconcileCanvasLayout = useCodeHQStore((state) => state.reconcileCanvasLayout);
   const layoutResetRevision = useCodeHQStore((state) => state.layoutResetRevision);
   const selectedStepId = useCodeHQStore((state) => state.selectedStepId);
@@ -160,21 +150,14 @@ function WorkflowCanvasInner({
     }
   }, [canvasId, setCanvasView, view]);
 
-  useLayoutEffect(() => {
-    matchCardSize(canvasId, view);
-  }, [canvasId, cardSize, matchCardSize, view]);
-
-  const layout = useMemo(() => computeLayout(workflow, { view, cardSize }), [workflow, view, cardSize]);
+  const layout = useMemo(() => computeLayout(workflow, { view }), [workflow, view]);
   const backEdgeIds = useMemo(() => computeBackEdgeIds(workflow), [workflow]);
-  const bendResetKey = useMemo(
-    () => `${layoutResetRevision}:${JSON.stringify(layout.nodes.map(({ id, x, y, width, height }) => ({ id, x, y, width, height })))}`,
-    [layout, layoutResetRevision],
-  );
 
   // Path tracing follows the pointer only. Focus and selection outlive the gesture that set
   // them (closing a step card hands focus back to its node), so tracing them left the board
   // dimmed after the user had moved on.
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
+  const [dragTrace, setDragTrace] = useState<{ pointerId: number; anchorId: string | null } | null>(null);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [imageExporting, setImageExporting] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
@@ -182,7 +165,7 @@ function WorkflowCanvasInner({
   const [legendFocus, setLegendFocus] = useState<string | null>(null);
   const realStepIds = useMemo(() => new Set(workflow.steps.map((step) => step.id)), [workflow]);
   const visualSelectedStepId = imageExporting ? null : selectedStepId;
-  const candidateTraceAnchorId = imageExporting ? null : hoveredStepId;
+  const candidateTraceAnchorId = imageExporting ? null : dragTrace !== null ? dragTrace.anchorId : hoveredStepId;
   const traceAnchorId = candidateTraceAnchorId !== null && realStepIds.has(candidateTraceAnchorId) ? candidateTraceAnchorId : null;
   const tracePath = useMemo(
     () => (traceAnchorId !== null ? computeTracePath(workflow, traceAnchorId) : null),
@@ -216,7 +199,7 @@ function WorkflowCanvasInner({
     return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
   }, [canvasLayout?.nodePositions, layout]);
 
-  const { containerRef, overflowsRight, overflowsBottom, fitToViewport, updateOverflow } = useCanvasFit({
+  const { containerRef, fitToViewport } = useCanvasFit({
     layoutBounds: fitBounds,
     workflowId: canvasId,
     workflowRevision,
@@ -224,6 +207,38 @@ function WorkflowCanvasInner({
     reducedMotion,
     ...(chrome !== undefined ? { insets: chrome.fitInsets } : {}),
   });
+
+  // Moving nodes cross cards and edges under the pointer. Hold the starting trace so those
+  // hover changes cannot repeatedly brighten and dim the whole graph during a drag.
+  useEffect(() => {
+    if (dragTrace === null) {
+      return;
+    }
+    const finish = (event: PointerEvent): void => {
+      if (event.pointerId !== dragTrace.pointerId) {
+        return;
+      }
+      const node = event.type === "pointerup"
+        ? document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-step-node]")
+        : null;
+      setHoveredStepId(node !== null && node !== undefined && containerRef.current?.contains(node)
+        ? node.dataset.stepNode ?? null
+        : null);
+      setDragTrace(null);
+    };
+    const cancel = (): void => {
+      setHoveredStepId(null);
+      setDragTrace(null);
+    };
+    window.addEventListener("pointerup", finish, true);
+    window.addEventListener("pointercancel", finish, true);
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("pointerup", finish, true);
+      window.removeEventListener("pointercancel", finish, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [containerRef, dragTrace]);
 
   const { getTabIndex, handleNodeKeyDown, setRovingId, panToNode } = useCanvasKeyboardNav({
     workflow,
@@ -284,7 +299,6 @@ function WorkflowCanvasInner({
   const previousWorkflowId = useRef(canvasId);
   const previousRevision = useRef(workflowRevision);
   const previousView = useRef(view);
-  const previousCardSize = useRef(cardSize);
   const handledLayoutResetRevision = useRef(layoutResetRevision);
   useLayoutEffect(() => {
     const reset = previousWorkflowId.current !== canvasId;
@@ -293,12 +307,10 @@ function WorkflowCanvasInner({
     // Expanding a card keeps positions, so the rest of the map holds still.
     // Switching views re-flows every card too, and the cards glide to their new places.
     const viewChanged = previousView.current !== view;
-    // A new card format changes every card's size, so the old positions would overlap.
-    const reflow = reset || viewChanged || previousCardSize.current !== cardSize || previousRevision.current !== workflowRevision;
+    const reflow = reset || viewChanged || previousRevision.current !== workflowRevision;
     previousWorkflowId.current = canvasId;
     previousRevision.current = workflowRevision;
     previousView.current = view;
-    previousCardSize.current = cardSize;
     const from = new Map<string, { x: number; y: number }>();
     setNodes((current) => {
       const positions = new Map(current.map((node) => [node.id, node.position]));
@@ -337,7 +349,7 @@ function WorkflowCanvasInner({
       cancelAnimationFrame(frame);
       setNodes((current) => current.map((node) => ({ ...node, position: to.get(node.id) ?? node.position })));
     };
-  }, [canvasId, canvasLayout?.nodePositions, cardSize, generatedNodes, reducedMotion, setNodes, view, workflowRevision]);
+  }, [canvasId, canvasLayout?.nodePositions, generatedNodes, reducedMotion, setNodes, view, workflowRevision]);
   // A new view has new bounds: frame it while the cards glide.
   const framedView = useRef(view);
   useLayoutEffect(() => {
@@ -355,21 +367,16 @@ function WorkflowCanvasInner({
     setNodes((current) => restoreGeneratedNodePositions(current, generatedNodes));
     fitToViewport(reducedMotion ? 0 : 400);
   }, [fitToViewport, generatedNodes, layoutResetRevision, reducedMotion, setNodes]);
-  const handleBendChange = useCallback(
-    (edgeId: string, bend: Parameters<typeof saveEdgeBend>[2]) => saveEdgeBend(canvasId, edgeId, bend),
-    [canvasId, saveEdgeBend],
-  );
   const baseEdges = useMemo(
-    () => buildFlowEdges(layout, backEdgeIds, tracePath?.edgeIds ?? null, bendResetKey, canvasLayout?.edgeBends, handleBendChange),
-    [layout, backEdgeIds, tracePath, bendResetKey, canvasLayout?.edgeBends, handleBendChange],
+    () => buildFlowEdges(layout, backEdgeIds, tracePath?.edgeIds ?? null),
+    [layout, backEdgeIds, tracePath],
   );
   useEffect(() => {
     reconcileCanvasLayout(
       canvasId,
       new Set(layout.nodes.map((node) => node.id)),
-      new Set(layout.edges.map((edge) => edge.id)),
     );
-  }, [canvasId, layout.edges, layout.nodes, reconcileCanvasLayout]);
+  }, [canvasId, layout.nodes, reconcileCanvasLayout]);
   const edges = useMemo(() => {
     const nodeBounds = new Map<string, { x: number; y: number; width: number; height: number }>();
     const initialPositions = new Map(
@@ -423,24 +430,9 @@ function WorkflowCanvasInner({
     setRovingId(node.id);
   };
 
-  // The overflow cues pan most of a screen toward the hidden part of the map.
-  const panCanvas = useCallback((direction: "right" | "bottom") => {
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (rect === undefined) {
-      return;
-    }
-    const viewport = reactFlowInstance.getViewport();
-    void reactFlowInstance.setViewport(
-      direction === "right"
-        ? { ...viewport, x: viewport.x - rect.width * 0.6 }
-        : { ...viewport, y: viewport.y - rect.height * 0.6 },
-      { duration: reducedMotion ? 0 : 300 },
-    );
-  }, [containerRef, reactFlowInstance, reducedMotion]);
-
   const handleExport = useCallback(() => setExportDialogOpen(true), []);
   const downloadExport = useCallback(async (hideFilePaths: boolean): Promise<void> => {
-    const artifact = await fetchWorkflowExport(workflow.id, hideFilePaths, cardSize);
+    const artifact = await fetchWorkflowExport(workflow.id, hideFilePaths);
     const url = URL.createObjectURL(artifact.blob);
     const link = document.createElement("a");
     link.href = url;
@@ -450,7 +442,7 @@ function WorkflowCanvasInner({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-  }, [cardSize, workflow.id]);
+  }, [workflow.id]);
   const downloadImage = useCallback(async (): Promise<void> => {
     const viewport = containerRef.current?.querySelector<HTMLElement>(".react-flow__viewport");
     if (viewport === undefined || viewport === null || nodes.length === 0) {
@@ -505,7 +497,7 @@ function WorkflowCanvasInner({
     }
   }, [containerRef, nodes, workflow.name]);
   const shareExport = useCallback(async (hideFilePaths: boolean): Promise<void> => {
-    const artifact = await fetchWorkflowExport(workflow.id, hideFilePaths, cardSize);
+    const artifact = await fetchWorkflowExport(workflow.id, hideFilePaths);
     const file = new File([artifact.blob], artifact.filename, { type: "text/html" });
     const shareData = { files: [file], title: workflow.name, text: "HQFlow workflow export" };
     if (typeof navigator.share === "function" && (typeof navigator.canShare !== "function" || navigator.canShare(shareData))) {
@@ -513,7 +505,7 @@ function WorkflowCanvasInner({
       return;
     }
     await downloadExport(hideFilePaths);
-  }, [cardSize, downloadExport, workflow.id, workflow.name]);
+  }, [downloadExport, workflow.id, workflow.name]);
 
   const stepNodeCount = nodes.filter((node) => node.type === "step").length;
   const showMinimap = stepNodeCount > MINIMAP_NODE_THRESHOLD;
@@ -548,7 +540,17 @@ function WorkflowCanvasInner({
           {chrome.controlsTarget !== null ? createPortal(<CanvasDockControls {...toolbarProps} />, chrome.controlsTarget) : null}
         </>
       )}
-      <div className={styles.stage} ref={containerRef} data-legend-focus={legendFocus ?? undefined}>
+      <div
+        className={styles.stage}
+        ref={containerRef}
+        data-legend-focus={legendFocus ?? undefined}
+        onPointerDownCapture={(event) => {
+          if (event.button === 0 && event.target instanceof Element
+            && event.target.closest("[data-step-node]") !== null) {
+            setDragTrace({ pointerId: event.pointerId, anchorId: traceAnchorId });
+          }
+        }}
+      >
         {stageOverlay}
         <EdgeMarkers />
         <ReactFlow
@@ -567,7 +569,6 @@ function WorkflowCanvasInner({
           minZoom={0.2}
           maxZoom={2}
           onlyRenderVisibleElements={!imageExporting && nodes.length > VIRTUALIZE_NODE_THRESHOLD}
-          onMove={(_event, viewport) => updateOverflow(viewport)}
           // Only the reader's own gestures count; a programmatic fit or pan has no event.
           onMoveStart={(event) => { if (event !== null) chrome?.onCanvasMove(true); }}
           onMoveEnd={(event) => { if (event !== null) chrome?.onCanvasMove(false); }}
@@ -617,11 +618,6 @@ function WorkflowCanvasInner({
             onDismiss={() => setDismissedHint({ canvasId, view: suggestedView })}
             {...(chrome !== undefined ? { bottomInset: chrome.fitInsets.bottom } : {})}
           />
-        ) : null}
-        {live.plan !== null ? <BuildToast key={live.plan.id} plan={live.plan} fileName={`${workflow.id}.json`} /> : null}
-        {overflowsRight ? <CanvasOverflowIndicator direction="right" onPan={panCanvas} /> : null}
-        {overflowsBottom ? (
-          <CanvasOverflowIndicator direction="bottom" onPan={panCanvas} {...(chrome !== undefined ? { bottomInset: chrome.dockClearance } : {})} />
         ) : null}
       </div>
       {exportDialogOpen ? (

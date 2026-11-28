@@ -1,10 +1,9 @@
-import { useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { BaseEdge, EdgeLabelRenderer, getBezierPath, getSmoothStepPath, Position, useNodesData, useReactFlow, type EdgeProps } from "@xyflow/react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, getSmoothStepPath, Position, useNodesData, type EdgeProps } from "@xyflow/react";
 import { categoryToken, connectionStyle, outcomeEdgeStyle, RETRY_EDGE_VISUAL } from "../../../design/semantics";
 import { RETRY_IN_FRACTION, RETRY_OUT_FRACTION } from "../buildFlowElements";
 import { connectionLabelText } from "../edgeLabel";
 import type { CanvasFlowNode, WorkflowFlowEdge } from "../types";
-import type { CanvasBendSnap } from "../../../store/useCodeHQStore";
 import { edgeMarkerId } from "./EdgeMarkers";
 import styles from "./WorkflowEdge.module.css";
 
@@ -15,25 +14,12 @@ const RETRY_LABEL_LIFT = 12;
 const RETRY_LABEL_INSET = 36;
 const PARALLEL_EDGE_SPACING = 34;
 const RETURN_EDGE_LIFT = 84;
-const BEND_SNAP_DISTANCE_PX = 30;
-const BEND_ENDPOINT_LEAD = 18;
+const PARALLEL_ENDPOINT_LEAD = 18;
 /** The last stretch of a default curve is a straight run along the target port, longer than the
  * 10px arrowhead. The marker is oriented by the path's final tangent, which a bezier always makes
  * port-aligned; but when source and target nearly line up across the port axis, the curve only
  * turns in its last few pixels and the visible line cuts through one of the arrowhead's arms. */
 const ARROW_LEAD = 14;
-
-type BendSnap = CanvasBendSnap;
-interface BendState {
-  point: { x: number; y: number };
-  snap: BendSnap;
-  resetKey: string | undefined;
-}
-
-interface EdgeEndpoint {
-  point: { x: number; y: number };
-  position: Position;
-}
 
 function portControlPoint(point: { x: number; y: number }, position: Position, reach: number): { x: number; y: number } {
   switch (position) {
@@ -46,19 +32,6 @@ function portControlPoint(point: { x: number; y: number }, position: Position, r
     case Position.Bottom:
       return { x: point.x, y: point.y + reach };
   }
-}
-
-function snappedBendRoute(source: EdgeEndpoint, target: EdgeEndpoint, snap: Exclude<BendSnap, null>): { point: { x: number; y: number }; path: string } {
-  const sourceLead = portControlPoint(source.point, source.position, BEND_ENDPOINT_LEAD);
-  const targetLead = portControlPoint(target.point, target.position, BEND_ENDPOINT_LEAD);
-  const point = snap === "source-x"
-    ? { x: sourceLead.x, y: targetLead.y }
-    : { x: targetLead.x, y: sourceLead.y };
-
-  return {
-    point,
-    path: `M${source.point.x},${source.point.y} L${sourceLead.x},${sourceLead.y} L${point.x},${point.y} L${targetLead.x},${targetLead.y} L${target.point.x},${target.point.y}`,
-  };
 }
 
 /** The live build's ink easing (liveBuild.css `hqEdgeDraw`); the riding cursor uses it too. */
@@ -123,6 +96,11 @@ const COMET_SPEED = 150;
 const COMET_REST = 700;
 const COMET_TAIL = 8;
 const COMET_TAIL_STEP = 3.1;
+/** The comet fades in over the first and out over the last this share of its run. */
+const COMET_FADE = 0.05;
+/** A route that changes length by more than this share retimes the comet to keep its speed;
+ * smaller changes, such as a card dragged a little, only move its route. */
+const COMET_RETIME_SHARE = 0.25;
 
 /** Where along the edge the comet switches from the source colour to the target colour: it
  * holds the source colour, crossfades over a short stretch, then holds the target colour, so the
@@ -145,44 +123,51 @@ function HandoffComet({ path, maskId, from, to }: { path: string; maskId: string
   const headRef = useRef<SVGCircleElement>(null);
   const cutRef = useRef<SVGCircleElement>(null);
   const tailRefs = useRef<Array<SVGCircleElement | null>>([]);
+  const run = useRef<{ animations: Animation[]; travel: number; from: string; to: string } | null>(null);
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (track === null || typeof track.getTotalLength !== "function") {
       return;
     }
+    // The circles ride the route as a CSS motion path, so a dragged card only swaps the route:
+    // the running animations keep their place, and nothing is sampled or rebuilt per move.
+    const circles = [headRef.current, cutRef.current, ...tailRefs.current];
+    circles.forEach((circle) => circle?.style.setProperty("offset-path", `path("${path}")`));
+    const length = track.getTotalLength();
+    const travel = (length / COMET_SPEED) * 1000;
+    const previous = run.current;
+    if (previous !== null && previous.from === from && previous.to === to
+      && Math.abs(travel - previous.travel) <= previous.travel * COMET_RETIME_SHARE) {
+      return;
+    }
+
     const style = getComputedStyle(track);
     const resolve = (name: string): string => style.getPropertyValue(name).trim() || "currentColor";
     const fromColor = resolve(from);
     const toColor = resolve(to);
-    const length = track.getTotalLength();
-    const travel = (length / COMET_SPEED) * 1000;
     const duration = travel + COMET_REST;
     const share = travel / duration;
-    const samples = Math.max(12, Math.ceil(length / 8));
-    const frames = (peak: number, cut: boolean): Keyframe[] => {
-      const list: Keyframe[] = [];
-      // Exact keyframes at both ends of the switch keep it crisp on short edges too.
-      const shares = [...Array.from({ length: samples + 1 }, (_, k) => k / samples), COMET_SWITCH_START, COMET_SWITCH_END]
-        .sort((a, b) => a - b);
-      for (const s of shares) {
-        const point = track.getPointAtLength(length * s);
-        const fade = Math.max(0, Math.min(1, s / 0.05, (1 - s) / 0.05));
-        list.push(cut
-          ? { offset: s * share, transform: `translate(${point.x}px, ${point.y}px) scale(${fade})` }
+    // Keyframes at the fade ends and across the colour switch; the motion between them is linear.
+    const switchSteps = [0.25, 0.5, 0.75].map((t) => COMET_SWITCH_START + (COMET_SWITCH_END - COMET_SWITCH_START) * t);
+    const stops = [0, COMET_FADE, COMET_SWITCH_START, ...switchSteps, COMET_SWITCH_END, 1 - COMET_FADE, 1];
+    const frames = (peak: number, cut: boolean): Keyframe[] => [
+      ...stops.map((s): Keyframe => {
+        const fade = Math.max(0, Math.min(1, s / COMET_FADE, (1 - s) / COMET_FADE));
+        return cut
+          ? { offset: s * share, offsetDistance: `${s * 100}%`, transform: `scale(${fade})` }
           : {
               offset: s * share,
-              transform: `translate(${point.x}px, ${point.y}px)`,
+              offsetDistance: `${s * 100}%`,
               fill: s <= COMET_SWITCH_START
                 ? fromColor
                 : s >= COMET_SWITCH_END
                   ? toColor
                   : `color-mix(in oklch, ${toColor} ${Math.round(((s - COMET_SWITCH_START) / (COMET_SWITCH_END - COMET_SWITCH_START)) * 100)}%, ${fromColor})`,
               opacity: fade * peak,
-            });
-      }
-      list.push(cut ? { offset: 1, transform: "scale(0)" } : { offset: 1, opacity: 0 });
-      return list;
-    };
+            };
+      }),
+      cut ? { offset: 1, offsetDistance: "100%", transform: "scale(0)" } : { offset: 1, offsetDistance: "100%", opacity: 0 },
+    ];
     const timing = { duration, iterations: Infinity, easing: "linear" } as const;
     const animations: Animation[] = [];
     if (headRef.current !== null) animations.push(headRef.current.animate(frames(1, false), timing));
@@ -193,8 +178,25 @@ function HandoffComet({ path, maskId, from, to }: { path: string; maskId: string
       const lag = ((index + 1) * COMET_TAIL_STEP / COMET_SPEED) * 1000;
       animations.push(circle.animate(frames(0.15 + 0.75 * tailShare, false), { ...timing, delay: lag }));
     });
-    return () => animations.forEach((animation) => animation.cancel());
+    if (previous !== null) {
+      // A much longer or shorter route changes the travel time. Keep the fraction already
+      // travelled, or the elapsed rest, rather than restarting at the source.
+      const time = Number(previous.animations[0]?.currentTime ?? 0);
+      const previousDuration = previous.travel + COMET_REST;
+      const cycle = Math.floor(time / previousDuration);
+      const phase = time % previousDuration;
+      const next = cycle * duration + (phase < previous.travel
+        ? (phase / previous.travel) * travel
+        : travel + phase - previous.travel);
+      animations.forEach((animation) => { animation.currentTime = next; });
+      previous.animations.forEach((animation) => animation.cancel());
+    }
+    run.current = { animations, travel, from, to };
   }, [path, from, to]);
+  useLayoutEffect(() => () => {
+    run.current?.animations.forEach((animation) => animation.cancel());
+    run.current = null;
+  }, []);
   return (
     <>
       <defs>
@@ -219,13 +221,35 @@ function HandoffComet({ path, maskId, from, to }: { path: string; maskId: string
   );
 }
 
-/** A polyline through `points` with each corner rounded off. */
+/** Round real turns, not the redundant points a router inserts along a straight run. */
 export function roundedPolylinePath(points: Array<{ x: number; y: number }>, radius = EDGE_BORDER_RADIUS): string {
+  const turns: typeof points = [];
+  for (const point of points) {
+    const last = turns.at(-1);
+    if (last?.x === point.x && last.y === point.y) continue;
+    while (turns.length >= 2) {
+      const a = turns[turns.length - 2]!;
+      const b = turns[turns.length - 1]!;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const nextDx = point.x - b.x;
+      const nextDy = point.y - b.y;
+      // Keep reversals: removing them would cut across the route instead of simplifying it.
+      if (dx * nextDy !== dy * nextDx || dx * nextDx + dy * nextDy < 0) break;
+      turns.pop();
+    }
+    turns.push(point);
+  }
+  points = turns;
   let path = `M${points[0]!.x},${points[0]!.y}`;
   for (let i = 1; i < points.length - 1; i += 1) {
     const a = points[i - 1]!;
     const b = points[i]!;
     const c = points[i + 1]!;
+    if ((b.x - a.x) * (c.y - b.y) === (b.y - a.y) * (c.x - b.x)) {
+      path += ` L${b.x},${b.y}`;
+      continue;
+    }
     const l1 = Math.hypot(b.x - a.x, b.y - a.y) || 1;
     const l2 = Math.hypot(c.x - b.x, c.y - b.y) || 1;
     const r = Math.min(radius, l1 / 2, l2 / 2);
@@ -258,7 +282,7 @@ export function arrowSafeBezierPath(
   return [`${path} L${target.x},${target.y}`, labelX, labelY];
 }
 
-function smoothBendPath(
+function parallelEdgePath(
   source: { x: number; y: number },
   sourcePosition: Position,
   bend: { x: number; y: number },
@@ -274,8 +298,8 @@ function smoothBendPath(
     targetDistance,
     length / 2,
   ) * 0.35;
-  const sourceLead = portControlPoint(source, sourcePosition, Math.min(BEND_ENDPOINT_LEAD, sourceDistance / 3));
-  const targetLead = portControlPoint(target, targetPosition, Math.min(BEND_ENDPOINT_LEAD, targetDistance / 3));
+  const sourceLead = portControlPoint(source, sourcePosition, Math.min(PARALLEL_ENDPOINT_LEAD, sourceDistance / 3));
+  const targetLead = portControlPoint(target, targetPosition, Math.min(PARALLEL_ENDPOINT_LEAD, targetDistance / 3));
   const sourceControl = portControlPoint(
     sourceLead,
     sourcePosition,
@@ -327,10 +351,6 @@ function edgeCarriesTravelingOrb(variant: string | undefined): boolean {
  * handle coordinates, so every path remains attached while a card is dragged.
  */
 export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition }: EdgeProps<WorkflowFlowEdge>) {
-  const { screenToFlowPosition, getZoom } = useReactFlow();
-  const [bend, setBend] = useState<BendState | null>(null);
-  const [draggingForKey, setDraggingForKey] = useState<string | undefined | null>(null);
-  const pendingBend = useRef<BendState | null>(null);
   const endpoints = useNodesData<CanvasFlowNode>([source, target]);
   const maskBaseId = `codehq-label-gap${useId()}`;
   // The label's laid-out size in flow units (the label renderer sits inside the viewport
@@ -359,14 +379,7 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
   }
 
   const { connection, retry = false, returnEdge = false, branch = false, outcomeBand, dimmed, traced } = data;
-  const activeBend = bend !== null && bend.resetKey === data.bendResetKey
-    ? bend
-    : data.savedBend === undefined
-      ? null
-      : { ...data.savedBend, resetKey: data.bendResetKey };
-  const dragging = draggingForKey === data.bendResetKey;
   const { turnY, returnX } = data;
-  const bendable = !retry && !returnEdge && !branch && turnY === undefined;
   const isRetryLoop = retry;
   const visual = isRetryLoop
     ? RETRY_EDGE_VISUAL
@@ -416,19 +429,32 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
     labelX = (sourceX + targetX) / 2;
     labelY = liftY;
   } else {
-    const geometry = branch || data.routing === "step"
-      ? getSmoothStepPath({
-          sourceX,
-          sourceY,
-          sourcePosition,
-          targetX,
-          targetY,
-          targetPosition,
-          borderRadius: EDGE_BORDER_RADIUS,
-          offset: 28,
-        })
-      : arrowSafeBezierPath({ x: sourceX, y: sourceY }, sourcePosition, { x: targetX, y: targetY }, targetPosition);
-    [path, labelX, labelY] = geometry;
+    if (branch || data.routing === "step") {
+      const facingGap = sourcePosition === Position.Right && targetPosition === Position.Left ? targetX - sourceX
+        : sourcePosition === Position.Left && targetPosition === Position.Right ? sourceX - targetX
+          : sourcePosition === Position.Bottom && targetPosition === Position.Top ? targetY - sourceY
+            : sourcePosition === Position.Top && targetPosition === Position.Bottom ? sourceY - targetY : 0;
+      [path, labelX, labelY] = getSmoothStepPath({
+        sourceX,
+        sourceY,
+        sourcePosition,
+        targetX,
+        targetY,
+        targetPosition,
+        // Get the orthogonal route first; apply rounding after removing straight-run points.
+        borderRadius: 0,
+        // Keep the leads apart, even with fractional coordinates, to avoid a backwards kink.
+        offset: facingGap > 0 ? Math.min(28, facingGap / 4) : 28,
+      });
+      // At radius zero, each Q control point equals its endpoint. M/L/Q endpoints therefore
+      // describe the original polyline without needing to approximate or sample the path.
+      path = roundedPolylinePath([...path.matchAll(/[MLQ]([^MLQ]+)/g)].map((match) => {
+        const coordinates = match[1]!.trim().split(/[\s,]+/).map(Number);
+        return { x: coordinates.at(-2)!, y: coordinates.at(-1)! };
+      }));
+    } else {
+      [path, labelX, labelY] = arrowSafeBezierPath({ x: sourceX, y: sourceY }, sourcePosition, { x: targetX, y: targetY }, targetPosition);
+    }
     const parallelOffset = data.parallelOffset ?? 0;
     if (parallelOffset !== 0) {
       const length = Math.hypot(targetX - sourceX, targetY - sourceY) || 1;
@@ -437,31 +463,10 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
         x: (sourceX + targetX) / 2 - ((targetY - sourceY) / length) * spread,
         y: (sourceY + targetY) / 2 + ((targetX - sourceX) / length) * spread,
       };
-      path = smoothBendPath({ x: sourceX, y: sourceY }, sourcePosition, fanPoint, { x: targetX, y: targetY }, targetPosition);
+      path = parallelEdgePath({ x: sourceX, y: sourceY }, sourcePosition, fanPoint, { x: targetX, y: targetY }, targetPosition);
       labelX = fanPoint.x;
       labelY = fanPoint.y;
     }
-  }
-
-  let bendPoint = activeBend?.point;
-  const sourceEndpoint = { point: { x: sourceX, y: sourceY }, position: sourcePosition };
-  const targetEndpoint = { point: { x: targetX, y: targetY }, position: targetPosition };
-  if (bendable && bendPoint !== undefined) {
-    if (activeBend?.snap === null) {
-      path = smoothBendPath(
-        sourceEndpoint.point,
-        sourceEndpoint.position,
-        bendPoint,
-        targetEndpoint.point,
-        targetEndpoint.position,
-      );
-    } else if (activeBend?.snap !== undefined) {
-      const route = snappedBendRoute(sourceEndpoint, targetEndpoint, activeBend.snap);
-      bendPoint = route.point;
-      path = route.path;
-    }
-    labelX = bendPoint.x;
-    labelY = bendPoint.y;
   }
 
   const strokeWidth = EDGE_STROKE_WIDTH + (traced ? TRACED_STROKE_BOOST : 0);
@@ -500,7 +505,6 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
 
   const labelText = isRetryLoop ? (connectionLabelText(connection) ?? "retry") : connectionLabelText(connection);
   const showLabel = labelText !== undefined;
-  const handlePoint = bendPoint ?? { x: labelX, y: labelY };
   const showTravelingOrb = !dimmed && edgeCarriesTravelingOrb(markerVariant);
   const cometActive = showTravelingOrb && traced && !prefersReducedMotion();
   const cometMaskId = `${maskBaseId}-comet-${id}`.replace(/[^\w-]/g, "_");
@@ -509,58 +513,6 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
   const buildTiming = build !== undefined
     ? ({ "--hq-delay": `${build.delay}ms`, "--hq-dur": `${build.duration}ms` } as CSSProperties)
     : undefined;
-
-  const handleBendMove = (event: ReactPointerEvent<HTMLButtonElement>): void => {
-    if (!dragging) {
-      return;
-    }
-    event.stopPropagation();
-    const point = screenToFlowPosition({ x: event.clientX, y: event.clientY });
-    const snapDistance = BEND_SNAP_DISTANCE_PX / getZoom();
-    const candidates = ([
-      { ...snappedBendRoute(sourceEndpoint, targetEndpoint, "source-x"), snap: "source-x" },
-      { ...snappedBendRoute(sourceEndpoint, targetEndpoint, "target-x"), snap: "target-x" },
-    ] satisfies Array<{ point: { x: number; y: number }; snap: Exclude<BendSnap, null> }>).filter(({ point: corner }) => (
-      Math.hypot(corner.x - sourceX, corner.y - sourceY) > 1
-      && Math.hypot(targetX - corner.x, targetY - corner.y) > 1
-    ));
-    const nearest = candidates
-      .map((candidate) => ({ ...candidate, distance: Math.hypot(point.x - candidate.point.x, point.y - candidate.point.y) }))
-      .sort((a, b) => a.distance - b.distance)[0];
-    const next: BendState = nearest !== undefined && nearest.distance <= snapDistance
-      ? { point: nearest.point, snap: nearest.snap, resetKey: data.bendResetKey }
-      : { point, snap: null, resetKey: data.bendResetKey };
-    setBend(next);
-    pendingBend.current = next;
-  };
-
-  const bendHandlers = {
-    onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>): void => {
-      event.preventDefault();
-      event.stopPropagation();
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-      pendingBend.current = null;
-      setDraggingForKey(data.bendResetKey);
-    },
-    onPointerMove: handleBendMove,
-    onPointerUp: (event: ReactPointerEvent<HTMLButtonElement>): void => {
-      event.stopPropagation();
-      event.currentTarget.releasePointerCapture?.(event.pointerId);
-      setDraggingForKey(null);
-      const completedBend = pendingBend.current;
-      pendingBend.current = null;
-      if (completedBend !== null) {
-        data.onBendChange?.({ point: completedBend.point, snap: completedBend.snap });
-      }
-    },
-    onPointerCancel: (): void => {
-      pendingBend.current = null;
-      setDraggingForKey(null);
-    },
-  };
-  const bendTitle = activeBend?.snap === "source-x" || activeBend?.snap === "target-x"
-    ? "Snapped to a 90-degree corner; drag to adjust"
-    : "Drag to bend; move near a corner to snap";
 
   // Text-only labels: the line stops at the word and continues after it. The gap is a mask cut the
   // size of the label box, so the halo, the line, and the live-build ink all break around it.
@@ -636,57 +588,17 @@ export function WorkflowEdge({ id, data, source, target, sourceX, sourceY, sourc
       {build !== undefined ? <InkDrop id={id} set={build.set} path={path} delay={build.delay} duration={build.duration} color={`var(${visual.varName})`} /> : null}
       {showLabel ? (
         <EdgeLabelRenderer>
-          {bendable ? (
-            // On a bendable edge the word is the bend handle: pull the word to bend the edge.
-            <button
-              ref={labelRef}
-              type="button"
-              className={`${labelClassName} ${styles.labelHandle}`}
-              data-edge-label={id}
-              data-edge-kind={markerVariant ?? "success"}
-              data-edge-bend-handle={id}
-              data-active={dragging}
-              aria-label={`Bend edge ${id}`}
-              title={`${labelText}\n${bendTitle}`}
-              style={labelStyle}
-              {...bendHandlers}
-            >
-              {labelText}
-            </button>
-          ) : (
-            <div
-              ref={labelRef}
-              className={`${labelClassName} ${styles.labelHoverable}`}
-              data-edge-label={id}
-              data-edge-kind={markerVariant ?? "success"}
-              title={labelText}
-              style={labelStyle}
-            >
-              {labelText}
-            </div>
-          )}
+          <div
+            ref={labelRef}
+            className={`${labelClassName} ${styles.labelHoverable}`}
+            data-edge-label={id}
+            data-edge-kind={markerVariant ?? "success"}
+            title={labelText}
+            style={labelStyle}
+          >
+            {labelText}
+          </div>
         </EdgeLabelRenderer>
-      ) : null}
-      {bendable && !showLabel ? (
-        <foreignObject
-          className={styles.bendHandleRegion}
-          x={handlePoint.x - 18}
-          y={handlePoint.y - 18}
-          width={36}
-          height={36}
-        >
-          <button
-            type="button"
-            className={styles.bendHandle}
-            data-edge-bend-handle={id}
-            data-active={dragging}
-            data-snapped={activeBend?.snap !== null && activeBend?.snap !== undefined}
-            style={{ color: `var(${visual.varName})` }}
-            aria-label={`Bend edge ${id}`}
-            title={bendTitle}
-            {...bendHandlers}
-          />
-        </foreignObject>
       ) : null}
     </>
   );

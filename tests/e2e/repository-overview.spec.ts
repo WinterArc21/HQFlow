@@ -47,7 +47,10 @@ test.describe("initialized but no workflow files", () => {
     );
 
     await expect(page.getByRole("heading", { name: "Repository Overview" })).toBeVisible();
+    // The title is a pill; clicking it opens the card with the overview's details.
+    await page.getByRole("button", { name: "Workflows: Overview" }).click();
     await expect(page.getByText("0 of 2 workflows mapped")).toBeVisible();
+    await page.keyboard.press("Escape");
     const checkoutCard = page.locator('[data-step-node="checkout"]');
     await expect(checkoutCard).toBeVisible();
     await expect(page.locator('[data-step-node="fulfilment"]')).toBeVisible();
@@ -63,13 +66,7 @@ test.describe("initialized but no workflow files", () => {
     await page.mouse.move(cardBox!.x + cardBox!.width / 2 + 80, cardBox!.y + cardBox!.height / 2 + 50, { steps: 4 });
     await page.mouse.up();
 
-    const bendHandle = page.getByRole("button", { name: "Bend edge repository-handoff-0" });
-    const bendBox = await bendHandle.boundingBox();
-    expect(bendBox).not.toBeNull();
-    await page.mouse.move(bendBox!.x + bendBox!.width / 2, bendBox!.y + bendBox!.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(bendBox!.x + bendBox!.width / 2 + 45, bendBox!.y + bendBox!.height / 2 + 45, { steps: 4 });
-    await page.mouse.up();
+    await expect(page.getByRole("button", { name: /^Bend edge / })).toHaveCount(0);
 
     await expect.poll(async () => {
       const raw = await fsp.readFile(path.join(root, ".codehq", ".runtime", "layout.json"), "utf-8").catch(() => "{}");
@@ -78,9 +75,6 @@ test.describe("initialized but no workflow files", () => {
       workflows: {
         "__repository-map__": {
           nodePositions: { checkout: { x: expect.any(Number), y: expect.any(Number) } },
-          edgeBends: {
-            "repository-handoff-0": { point: { x: expect.any(Number), y: expect.any(Number) } },
-          },
         },
       },
     });
@@ -97,9 +91,10 @@ test.describe("initialized but no workflow files", () => {
       }, null, 2),
     );
 
-    // The drags above folded the title to a pill; hovering it shows the details again.
-    await page.getByRole("banner").hover();
+    // The title is a pill; clicking it opens the card with the overview's details.
+    await page.getByRole("button", { name: "Workflows: Overview" }).click();
     await expect(page.getByText("1 of 2 workflows mapped")).toBeVisible();
+    await page.keyboard.press("Escape");
     await checkoutCard.click();
     await expect(page.getByRole("heading", { name: "Checkout" })).toBeVisible();
     await expect(page.locator('[data-step-node="receive-cart"]')).toBeVisible();

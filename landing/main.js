@@ -3,245 +3,204 @@
 
    Two pieces:
      1. the feature walkthrough around the embedded production canvas
-     2. the spine, one continuous line connecting the whole page
+     2. the halftone prints: each section's figure, printed in dots
    ========================================================================== */
 
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const NS = "http://www.w3.org/2000/svg";
 
 /* ==========================================================================
-   2. THE SPINE
-   One line down the page in the canvas notation. It forks where the argument
-   forks, fans into the three-move loop, enters the canvas, runs as a bus past
-   the principles, and terminates at the install step.
+   HALFTONE PRINTS
+   Each [data-print] host gets one canvas: a drawing painted offscreen, then
+   printed as dots whose size follows the painted alpha. Inks come from the
+   --print-* tokens in styles.css. The prints are static, so reduced motion
+   needs nothing special; they redraw when the layout width changes.
    ========================================================================== */
 
-function initSpine() {
-  const main = document.querySelector("main");
-  const svg = document.getElementById("spine");
-  if (!main || !svg) return;
-
-  let M = null;
-  const box = (name) => {
-    const el = main.querySelector(`[data-sp="${name}"]`);
-    if (!el) return null;
-    const r = el.getBoundingClientRect();
-    if (!r.width && !r.height) return null;
-    return {
-      x: r.left - M.left, y: r.top - M.top, w: r.width, h: r.height,
-      cx: r.left - M.left + r.width / 2, cy: r.top - M.top + r.height / 2,
-      right: r.right - M.left, bottom: r.bottom - M.top,
-    };
+function readInks() {
+  const css = getComputedStyle(document.documentElement);
+  const get = (name) => css.getPropertyValue(name).trim();
+  return {
+    ink: get("--print-ink"),
+    grey: get("--print-grey"),
+    soft: get("--print-soft-rgb").split(/[\s,]+/).join(","),
+    night: get("--print-night"),
   };
+}
 
-  /* rounded orthogonal elbows. the corner radius shrinks rather than
-     overshooting when the rail and the target are close together. */
-  const corner = (span, max) => Math.max(2, Math.min(max, Math.abs(span) * 0.45));
+function dotPrint({ width, height, step = 5, draw, fade }) {
+  const w = Math.max(1, Math.round(width)), h = Math.max(1, Math.round(height));
+  const off = document.createElement("canvas");
+  off.width = w; off.height = h;
+  const o = off.getContext("2d", { willReadFrequently: true });
+  draw(o, w, h);
+  const data = o.getImageData(0, 0, w, h).data;
 
-  const elbowRight = (x, fromY, toY, toX, max = 14) => {
-    const r = corner(Math.min(toX - x, toY - fromY), max);
-    return `M ${x} ${fromY} V ${toY - r} Q ${x} ${toY} ${x + r} ${toY} H ${toX}`;
-  };
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const canvas = document.createElement("canvas");
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  canvas.style.width = w + "px"; canvas.style.height = h + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.scale(dpr, dpr);
 
-  const elbowLeft = (fromX, y, x, toY, max = 14) => {
-    const r = corner(Math.min(fromX - x, toY - y), max);
-    return `M ${fromX} ${y} H ${x + r} Q ${x} ${y} ${x} ${y + r} V ${toY}`;
-  };
-
-  const build = () => {
-    M = main.getBoundingClientRect();
-    const W = main.offsetWidth, H = main.offsetHeight;
-    svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    svg.setAttribute("width", String(W));
-    svg.setAttribute("height", String(H));
-
-    const origin = box("origin");
-    if (!origin) return;
-    const railX = Math.round(origin.cx) + 0.5;
-
-    const contentEl = main.querySelector("#principles .tap h3");
-    const contentX = contentEl ? contentEl.getBoundingClientRect().left - M.left : railX + 78;
-
-    const segs = [];
-    const push = (sec, d, cls = "", draw = true, arrow = false) => segs.push({ sec, d, cls, draw, arrow });
-    const dots = [];
-
-    const why1 = box("why-1"), why2 = box("why-2"), why3 = box("why-3");
-    const hub = box("loop-hub");
-    const l1 = box("loop-1"), l2 = box("loop-2"), l3 = box("loop-3");
-    const lOut = box("loop-out");
-    const frame = box("canvas-frame");
-    const p1 = box("prin-1"), p4 = box("prin-4");
-    const term = box("install-node");
-
-    /* gentle cubic from a hub down into a station top */
-    const fan = (from, to) => {
-      const dy = Math.max(56, to.y - from.bottom);
-      const c1y = from.bottom + dy * 0.55;
-      const c2y = to.y - Math.min(28, dy * 0.35);
-      return `M ${from.cx} ${from.bottom} C ${from.cx} ${c1y}, ${to.cx} ${c2y}, ${to.cx} ${to.y}`;
-    };
-
-    /* The playable canvas follows the hero before the argument continues. */
-    if (frame && why3) {
-      push("canvas", elbowRight(railX, origin.bottom + 6, frame.y + 46, frame.x - 4), "", true, true);
-      push("canvas", elbowLeft(frame.x - 3, frame.bottom - 46, railX, frame.bottom + 34));
-      push("why", `M ${railX} ${frame.bottom + 34} V ${why3.cy}`);
-    }
-
-    /* two branches peel off and dead-end, the trunk continues.
-       when the layout is too narrow to fit a branch, the red marker on the
-       node carries the meaning on its own. */
-    for (const b of [why1, why2]) {
-      if (!b || b.x - 4 <= railX + 12) continue;
-      push("why", elbowRight(railX, b.cy - 26, b.cy, b.x - 4, 12), "is-fail", false);
-      dots.push({ sec: "why", x: railX, y: b.cy - 26 });
-    }
-    if (why3) push("why", `M ${why3.right + 3} ${why3.cy} H ${contentX - 10}`);
-
-    /* the loop: rail runs to the hub, then fans into three stations.
-       on the stacked layout the hub sits on the rail and the fan collapses
-       into short left-side taps. */
-    const hubbed = hub && Math.abs(hub.cx - railX) > 36;
-    if (why3 && hub) {
-      if (hubbed) {
-        /* leave the rail, rise into the hub from the left so the fan sits
-           above the row instead of reading as a left-to-right bus */
-        const approachY = hub.cy;
-        push("loop", `M ${railX} ${why3.cy} V ${approachY}`);
-        push("loop", `M ${railX} ${approachY} H ${hub.x - 4}`);
-      } else {
-        push("loop", `M ${railX} ${why3.cy} V ${hub.cy}`);
-      }
-    }
-
-    if (hub && l1 && l2 && l3) {
-      if (hubbed) {
-        push("loop", fan(hub, l1));
-        push("loop", fan(hub, l2));
-        push("loop", fan(hub, l3));
-      } else {
-        push("loop", `M ${railX} ${hub.cy} V ${l3.cy}`);
-        for (const s of [l1, l2, l3]) {
-          if (s && s.x - 4 > railX + 8) push("loop", `M ${railX} ${s.cy} H ${s.x - 4}`);
-        }
-      }
-    }
-
-    /* leave through Observe and rejoin the rail */
-    let joinY = null;
-    if (hubbed && lOut) {
-      joinY = lOut.cy + 36;
-      push("loop", `M ${lOut.cx} ${lOut.cy} V ${joinY}`);
-      push("loop", `M ${lOut.cx} ${joinY} H ${railX}`);
-    } else if (l3) {
-      joinY = l3.cy;
-    }
-
-    /* the bus, with a tap per principle */
-    if (frame && p1 && p4 && joinY != null) {
-      const principlesStart = joinY;
-      push("principles", `M ${railX} ${principlesStart} V ${p4.cy}`);
-      for (const n of ["prin-1", "prin-2", "prin-3", "prin-4"]) {
-        const t = box(n);
-        if (t) push("principles", `M ${t.right + 3} ${t.cy} H ${contentX - 10}`);
-      }
-    }
-
-    /* everything converges on one terminal node */
-    if (p4 && term) push("install", `M ${railX} ${p4.cy} V ${term.y - 4}`);
-
-    /* render */
-    svg.replaceChildren();
-
-    const defs = document.createElementNS(NS, "defs");
-    defs.innerHTML = `
-      <marker id="sp-arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
-        <path d="M0 0 L8 4 L0 8 z" fill="oklch(0.52 0 0)"/>
-      </marker>`;
-    svg.appendChild(defs);
-
-    const groups = new Map();
-    const groupFor = (sec) => {
-      let g = groups.get(sec);
-      if (!g) {
-        g = document.createElementNS(NS, "g");
-        g.setAttribute("class", "sp-group");
-        g.dataset.sec = sec;
-        groups.set(sec, g);
-        svg.appendChild(g);
-      }
-      return g;
-    };
-
-    for (const seg of segs) {
-      const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", seg.d);
-      path.setAttribute("pathLength", "1");
-      path.setAttribute("class", `sp-path ${seg.cls} ${seg.draw ? "is-draw" : "is-fade"}`.trim());
-      if (seg.arrow) path.setAttribute("marker-end", "url(#sp-arr)");
-      groupFor(seg.sec).appendChild(path);
-    }
-    for (const c of dots) {
-      const el = document.createElementNS(NS, "circle");
-      el.setAttribute("cx", String(c.x));
-      el.setAttribute("cy", String(c.y));
-      el.setAttribute("r", "3");
-      el.setAttribute("class", "sp-dot");
-      groupFor(c.sec).appendChild(el);
-    }
-    return groups;
-  };
-
-  let groups = build();
-
-  /* draw each section's segments as that section arrives */
-  const drawn = new Set(REDUCED ? ["why", "loop", "canvas", "principles", "install"] : []);
-  const applyDrawn = () => {
-    if (!groups) return;
-    for (const [sec, g] of groups) g.classList.toggle("in", drawn.has(sec));
-  };
-  applyDrawn();
-
-  if (!REDUCED) {
-    const io = new IntersectionObserver((entries) => {
-      let changed = false;
-      for (const en of entries) {
-        if (!en.isIntersecting) continue;
-        const id = en.target.id || "why";
-        if (!drawn.has(id)) { drawn.add(id); changed = true; }
-        io.unobserve(en.target);
-      }
-      if (changed) applyDrawn();
-    }, { rootMargin: "0px 0px -12% 0px", threshold: 0.02 });
-
-    for (const id of ["why", "loop", "canvas", "principles", "install"]) {
-      const el = document.getElementById(id);
-      if (el) io.observe(el);
+  const paths = new Map();
+  for (let row = 0, y = step / 2; y < h; y += step, row++) {
+    for (let x = row % 2 ? step : step / 2; x < w; x += step) {
+      const i = ((y | 0) * w + (x | 0)) * 4;
+      const a = data[i + 3] / 255;
+      if (a < 0.04) continue;
+      const r = step * 0.5 * Math.sqrt(a) * 0.92 * (fade ? fade(x, y, w, h) : 1);
+      if (r < 0.45) continue;
+      const key = `rgb(${data[i]},${data[i + 1]},${data[i + 2]})`;
+      if (!paths.has(key)) paths.set(key, new Path2D());
+      const p = paths.get(key);
+      p.moveTo(x + r, y);
+      p.arc(x, y, r, 0, Math.PI * 2);
     }
   }
+  for (const [color, p] of paths) { ctx.fillStyle = color; ctx.fill(p); }
+  return canvas;
+}
 
-  let raf = 0;
-  const rebuild = () => {
-    cancelAnimationFrame(raf);
-    raf = requestAnimationFrame(() => {
-      groups = build();
-      applyDrawn();
-    });
+/* Strokes an inline icon SVG (path, rect, circle children) onto a canvas at (x, y), `size` wide. */
+function drawSVG(o, svg, x, y, size, color, weight = 1) {
+  const vb = (svg.getAttribute("viewBox") || "0 0 24 24").trim().split(/[\s,]+/).map(Number);
+  const s = size / vb[2];
+  o.save();
+  o.translate(x, y);
+  o.scale(s, s);
+  o.translate(-vb[0], -vb[1]);
+  o.strokeStyle = color;
+  o.lineWidth = Number(svg.getAttribute("stroke-width") || 1.5) * weight;
+  o.lineCap = "round";
+  o.lineJoin = "round";
+  const num = (node, attr) => Number(node.getAttribute(attr) || 0);
+  for (const node of svg.querySelectorAll("path, rect, circle")) {
+    const p = new Path2D();
+    if (node.tagName === "path") p.addPath(new Path2D(node.getAttribute("d")));
+    else if (node.tagName === "rect") p.roundRect(num(node, "x"), num(node, "y"), num(node, "width"), num(node, "height"), num(node, "rx"));
+    else p.arc(num(node, "cx"), num(node, "cy"), num(node, "r"), 0, Math.PI * 2);
+    o.stroke(p);
+  }
+  o.restore();
+}
+
+const rr = (o, x, y, w, h, r) => { o.beginPath(); o.roundRect(x, y, w, h, r); o.fill(); };
+
+const dome = (o, inks, cx, cy, R, alpha) => {
+  const g = o.createRadialGradient(cx - R * 0.2, cy - R * 0.45, R * 0.05, cx, cy, R);
+  g.addColorStop(0, `rgba(${inks.soft},${alpha * 0.25})`);
+  g.addColorStop(0.75, `rgba(${inks.soft},${alpha * 0.45})`);
+  g.addColorStop(0.97, `rgba(${inks.soft},${alpha})`);
+  g.addColorStop(1, `rgba(${inks.soft},0)`);
+  o.fillStyle = g;
+  o.beginPath(); o.arc(cx, cy, R, 0, Math.PI * 2); o.fill();
+};
+
+/* One recipe per data-print value: the print's size and step, and what it draws. */
+const PRINTS = {
+  /* why: a wall of code */
+  code: (host, inks) => ({
+    draw(o, w) {
+      o.fillStyle = inks.grey;
+      const s = Math.min(1, w / 168); // the card's print panel narrows on a phone
+      const lines = [[0, .5], [1, .72], [1, .44], [2, .64], [2, .36], [1, .56], [0, .3], [1, .68], [2, .5]];
+      lines.forEach(([ind, f], i) => rr(o, (30 + ind * 22) * s, 20 + i * 15, (w - 90 * s) * f, 9, 4));
+    },
+    fade: (x, y, w, h) => 1 - (y / h) * 0.7,
+  }),
+
+  /* why: a stack of docs */
+  docs: (host, inks) => ({
+    draw(o, w, h) {
+      const x = w / 2 - 60;
+      [[x - 26, 34, .35], [x - 13, 22, .6], [x, 10, 1]].forEach(([px, py, a]) => {
+        o.globalAlpha = a; o.fillStyle = inks.grey; rr(o, px, py, 120, h - 30, 6);
+        o.globalCompositeOperation = "destination-out"; rr(o, px + 4, py + 4, 112, h - 38, 4);
+        o.globalCompositeOperation = "source-over";
+      });
+      o.globalAlpha = 1; o.fillStyle = inks.grey;
+      [.8, .6, .75, .5, .7, .4].forEach((f, i) => rr(o, x + 14, 26 + i * 16, 92 * f, 7, 3));
+    },
+  }),
+
+  /* map: the shadow under the tipped pull request, a flat disc seen low */
+  shadow: () => ({
+    step: 6,
+    draw(o, w, h) {
+      o.save(); o.translate(w / 2, h / 2); o.scale(1, h / w);
+      const g = o.createRadialGradient(0, 0, w * 0.1, 0, 0, w / 2);
+      g.addColorStop(0, "rgba(10,10,10,.5)"); g.addColorStop(1, "rgba(10,10,10,0)");
+      o.fillStyle = g; o.beginPath(); o.arc(0, 0, w / 2, 0, Math.PI * 2); o.fill(); o.restore();
+    },
+  }),
+
+  /* trust: the host's own icon, printed large */
+  icon: (host, inks) => {
+    const icon = host.querySelector("svg");
+    return {
+      step: 4,
+      draw(o, w, h) {
+        dome(o, inks, w / 2, h * 1.05, h * 0.82, 0.45);
+        drawSVG(o, icon, w / 2 - 46, h / 2 - 50, 92, inks.ink, 1.7);
+      },
+    };
+  },
+
+  /* footer: the wordmark, at most ~80% of the footer's width so it never crops on a phone */
+  word: (host, inks) => {
+    const size = Math.round(Math.min(230, host.clientWidth / 4.4));
+    const font = `600 ${size}px "Inter Tight"`;
+    return {
+      font,
+      width: host.clientWidth, height: size, step: size < 120 ? 4 : 6,
+      draw(o, w, h) {
+        o.font = font; o.textAlign = "center"; o.textBaseline = "alphabetic"; o.fillStyle = inks.night;
+        o.fillText("HQFlow", w / 2, h * 0.85);
+      },
+      fade: (x, y, w, h) => 0.35 + 0.65 * (1 - y / h),
+    };
+  },
+};
+
+function initPrints() {
+  const hosts = Array.from(document.querySelectorAll("[data-print]"));
+  if (!hosts.length) return;
+
+  const printAll = () => {
+    const inks = readInks();
+    for (const host of hosts) {
+      const recipe = PRINTS[host.dataset.print]?.(host, inks);
+      if (!recipe) continue;
+      const paint = () => {
+        const canvas = dotPrint({ width: host.clientWidth, height: host.clientHeight, step: 5, ...recipe });
+        host.querySelector(":scope > canvas")?.remove();
+        host.append(canvas);
+      };
+      if (recipe.font) document.fonts.load(recipe.font).then(paint, paint);
+      else paint();
+    }
   };
-  new ResizeObserver(rebuild).observe(main);
-  window.addEventListener("orientationchange", rebuild);
-  if (document.fonts?.ready) document.fonts.ready.then(rebuild).catch(() => {});
+  printAll();
+
+  /* Redraw only when the width changes: mobile browsers resize the height as their toolbars move. */
+  let width = window.innerWidth, timer = 0;
+  window.addEventListener("resize", () => {
+    if (window.innerWidth === width) return;
+    width = window.innerWidth;
+    clearTimeout(timer);
+    timer = window.setTimeout(printAll, 150);
+  });
 }
 
 /* ==========================================================================
-   3. FEATURE WALKTHROUGH
+   FEATURE WALKTHROUGH
    ========================================================================== */
 
 const TOUR_INSTRUCTIONS = {
+  draw: "Your agent saves the workflow file. HQFlow draws each step as it lands.",
   details: "Click “Agent Maps Code” to inspect its real sources, inputs, outputs, and agent boundary.",
   trace: "Hover “Agent Maps Code.” HQFlow strengthens its visible path and quiets everything else.",
-  arrange: "Drag a card to reshape the flow. Then drag the dot on a solid edge to bend or snap it.",
+  arrange: "Drag a card to reshape the flow. The edges follow.",
   export: "Export the complete diagram as a PNG, or take an interactive HTML snapshot offline.",
 };
 
@@ -306,17 +265,24 @@ async function downloadInteractiveDemo() {
 
 function initWalkthrough() {
   const tabs = Array.from(document.querySelectorAll("[data-tour-step]"));
+  const instructionLabel = document.querySelector("#tourInstruction span");
   const instruction = document.querySelector("#tourInstruction strong");
   const exportPreview = document.getElementById("tourExport");
   const frame = document.querySelector(".tour-frame");
   const formatInputs = Array.from(document.querySelectorAll('input[name="tour-export-format"]'));
   const downloadButton = document.getElementById("tourExportDownload");
   const error = document.getElementById("tourExportError");
-  if (!tabs.length || !instruction || !exportPreview || !frame || !formatInputs.length || !downloadButton || !error) return;
+  if (!tabs.length || !instructionLabel || !instruction || !exportPreview || !frame || !formatInputs.length || !downloadButton || !error) return;
+
+  /* The one canvas draws itself first (tab "draw"), then hosts the feature tour. */
+  const tell = (command) => frame.contentWindow?.postMessage({ type: "hqflow-demo", command }, window.location.origin);
+  const tabFor = (step) => tabs.find((tab) => tab.dataset.tourStep === step);
 
   const activate = (tab) => {
     const step = tab.dataset.tourStep;
     if (!step || !(step in TOUR_INSTRUCTIONS)) return;
+    tell(step === "draw" ? "replay" : "finish");
+    instructionLabel.textContent = step === "draw" ? "Live" : "Try it";
     for (const candidate of tabs) {
       const active = candidate === tab;
       candidate.classList.toggle("is-active", active);
@@ -329,6 +295,12 @@ function initWalkthrough() {
     exportPreview.setAttribute("aria-hidden", String(!showExport));
     if (showExport) exportPreview.querySelector("input:checked")?.focus();
   };
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== frame.contentWindow || event.data?.type !== "hqflow-demo") return;
+    if (event.data.event === "export") activate(tabFor("export"));
+    else if (event.data.event === "drawn" && tabFor("draw")?.classList.contains("is-active")) activate(tabFor("details"));
+  });
 
   tabs.forEach((tab, index) => {
     tab.addEventListener("click", () => activate(tab));
@@ -351,7 +323,7 @@ function initWalkthrough() {
   formatInputs.forEach((input) => input.addEventListener("change", updateFormat));
 
   document.querySelectorAll("[data-export-close]").forEach((button) => {
-    button.addEventListener("click", () => activate(tabs[0]));
+    button.addEventListener("click", () => activate(tabFor("details")));
   });
 
   downloadButton.addEventListener("click", async () => {
@@ -436,11 +408,148 @@ function initUI() {
     document.querySelectorAll(".section .reveal").forEach((el) => io.observe(el));
   }
 
+  initDownloads();
+
   const progress = document.querySelector(".progress");
   if (progress && REDUCED) progress.remove();
+}
+
+/* The npm download total beside the Get started button. The HTML holds a floor that only
+   goes stale low, since downloads never fall; on any failure that floor stays. npm caps one
+   range at 18 months, so the total since launch is summed over 500-day ranges. Cached for
+   the session so moving between pages does not ask again. */
+async function initDownloads() {
+  const slots = document.querySelectorAll("[data-downloads]");
+  if (!slots.length) return;
+  const KEY = "hqflow.downloads";
+  let total = Number(sessionStorage.getItem(KEY));
+  if (!total) {
+    const day = 864e5, end = Date.now(), ranges = [];
+    for (let from = Date.parse("2026-08-01"); from <= end; from += 500 * day) {
+      const to = Math.min(from + 499 * day, end);
+      ranges.push(`${new Date(from).toISOString().slice(0, 10)}:${new Date(to).toISOString().slice(0, 10)}`);
+    }
+    try {
+      const counts = await Promise.all(ranges.map(async (range) => {
+        const response = await fetch(`https://api.npmjs.org/downloads/point/${range}/hqflow`);
+        if (!response.ok) throw new Error(String(response.status));
+        return Number((await response.json()).downloads);
+      }));
+      total = counts.reduce((a, b) => a + b, 0);
+      if (!Number.isFinite(total) || total <= 0) return;
+      sessionStorage.setItem(KEY, String(total));
+    } catch {
+      return;
+    }
+  }
+  const label = total >= 1000 ? `${Math.floor(total / 100) / 10}k+` : String(total);
+  for (const slot of slots) {
+    slot.textContent = label;
+    slot.closest("a")?.setAttribute("aria-label", `HQFlow on npm: ${label} downloads`);
+  }
+}
+
+/* ==========================================================================
+   PRODUCT SHOT
+   The way-through card shows the app's step cards at real size. The board
+   fits the window like the canvas zoom; on a phone it crops at 36% rather
+   than shrinking further. The hover light follows the pointer, as in the app.
+   ========================================================================== */
+
+function initShot() {
+  const body = document.querySelector(".shot-body");
+  const board = body?.querySelector(".sn-world");
+  const zoom = body?.querySelector(".sn-zoom");
+  if (!body || !board || !zoom) return;
+  const fit = () => {
+    const k = Math.max(0.36, Math.min(0.62, (body.clientWidth - 40) / board.offsetWidth));
+    board.style.scale = String(k);
+    board.style.left = `${Math.max(16, (body.clientWidth - board.offsetWidth * k) / 2)}px`;
+    zoom.textContent = `${Math.round(k * 100)}%`;
+  };
+  fit();
+  new ResizeObserver(fit).observe(body);
+  board.addEventListener("pointermove", (event) => {
+    const card = event.target.closest(".sn-card");
+    if (!card) return;
+    const r = card.getBoundingClientRect();
+    card.style.setProperty("--mx", `${((event.clientX - r.left) / r.width) * 100}%`);
+    card.style.setProperty("--my", `${((event.clientY - r.top) / r.height) * 100}%`);
+  });
+}
+
+/* ==========================================================================
+   HERO NOTES
+   Each note's leader is one level line that ends on a ring sitting on its
+   layer's front edge. The notes stand in a column right of the stack, each
+   level with a point on its own layer's front edge, so the lines differ in
+   length instead of bending. The registration marks give the projected
+   corners, with the drop-in skipped to its end; a hover lift is a transition,
+   so its ring slides along the edge while the line stays level.
+   ========================================================================== */
+
+function initNotes() {
+  const iso = document.querySelector(".iso");
+  const pairs = [["n1", "cvs"], ["n2", "json"], ["n3", "src"]]
+    .map(([note, layer]) => [iso?.querySelector(`.iso-note.${note}`), iso?.querySelector(`.iso-layer.${layer} > .iso-reg`)]);
+  if (!iso || pairs.some(([note, reg]) => !note || !reg)) return;
+  const notes = pairs.map(([note]) => note);
+
+  /* measure the layers where the drop-in leaves them; a lift (a transition) still counts */
+  const atRest = (measure) => {
+    const drops = iso.getAnimations({ subtree: true }).filter((a) => a instanceof CSSAnimation && a.effect?.target?.closest?.(".iso-stack"));
+    const times = drops.map((a) => a.currentTime);
+    for (const a of drops) a.currentTime = a.effect.getComputedTiming().endTime;
+    try { return measure(); } finally { drops.forEach((a, i) => { a.currentTime = times[i]; }); }
+  };
+  /* each layer's right and bottom corners, in the view's own pixels (the phone layouts scale it down) */
+  const edges = () => atRest(() => {
+    const box = iso.getBoundingClientRect(), k = box.width / iso.offsetWidth;
+    return pairs.map(([, reg]) => {
+      const c = Array.from(reg.children, (i) => { const r = i.getBoundingClientRect(); return [(r.left - box.left) / k, (r.top - box.top) / k]; });
+      return { right: c.reduce((a, b) => (b[0] > a[0] ? b : a)), bottom: c.reduce((a, b) => (b[1] > a[1] ? b : a)) };
+    });
+  });
+
+  /* the line runs from the note's rule to where its height meets the layer's front-right edge */
+  const reach = () => edges().forEach(({ right, bottom }, i) => {
+    const y = notes[i].offsetTop + 9.5;
+    const t = Math.min(1, Math.max(0, (y - right[1]) / (bottom[1] - right[1])));
+    notes[i].style.setProperty("--len", `${notes[i].offsetLeft - (right[0] + (bottom[0] - right[0]) * t)}px`);
+  });
+
+  const place = () => {
+    const g = edges();
+    const box = iso.getBoundingClientRect(), k = box.width / iso.offsetWidth;
+    const room = (iso.parentElement.getBoundingClientRect().right - box.left) / k; // what the hero shows
+    const corner = Math.max(...g.map(({ right }) => right[0]));
+    const x = corner + Math.max(16, Math.min(64, room - corner - 150)); // closer in when narrow, so a title keeps ~150px
+    const mid = g[1].right[1] + (g[1].bottom[1] - g[1].right[1]) * 0.3; // note 02 sits level with this point on the JSON edge
+    notes.forEach((note, i) => {
+      const { right, bottom } = g[i];
+      note.style.setProperty("--x", `${x}px`);
+      note.style.width = `${Math.min(200, room - x - 4)}px`;
+      let y = Math.min(bottom[1] - 14, Math.max(right[1] + 14, mid + (i - 1) * 124));
+      if (i) y = Math.max(y, notes[i - 1].offsetTop + notes[i - 1].offsetHeight + 16 + 9.5); // the note above wrapped
+      note.style.setProperty("--y", `${y - 9.5}px`);
+    });
+    reach();
+  };
+
+  let raf = 0, moving = 0;
+  const follow = () => { reach(); raf = moving ? requestAnimationFrame(follow) : 0; };
+  const stack = iso.querySelector(".iso-stack");
+  stack.addEventListener("transitionrun", () => { if (!moving++ && !raf) raf = requestAnimationFrame(follow); });
+  stack.addEventListener("transitionend", () => { moving = Math.max(0, moving - 1); if (!moving) reach(); });
+  stack.addEventListener("transitioncancel", () => { moving = Math.max(0, moving - 1); if (!moving) reach(); });
+  place();
+  window.addEventListener("resize", place);
+  document.fonts?.ready.then(place).catch(() => {});
 }
 
 /* ---- boot ---- */
 initWalkthrough();
 initUI();
-initSpine();
+initPrints();
+initShot();
+initNotes();
