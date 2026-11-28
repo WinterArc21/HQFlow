@@ -136,7 +136,10 @@ h1, h2, h3 { font-family: var(--display); }
 .head-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .head-right .btn-solid { height: 38px; padding: 0 15px; border-radius: 9px; font-size: 13.5px; }
 
-/* The GitHub link doubles as the star prompt: icon and the live count. */
+.gh-link { display: inline-grid; width: 34px; height: 34px; place-items: center; border: 1px solid transparent; border-radius: 6px; color: var(--ink); transition: border-color 150ms ease-out, background-color 150ms ease-out; }
+.gh-link:hover { border-color: var(--line); background: rgb(var(--accent-rgb) / .05); }
+
+/* The npm link: icon and the live download count. */
 .dl-link { display: inline-flex; height: 34px; align-items: center; gap: 8px; padding: 0 10px; border: 1px solid transparent; border-radius: 6px; color: var(--ink-3); font-size: 13px; white-space: nowrap; transition: border-color 150ms ease-out, color 150ms ease-out, background-color 150ms ease-out; }
 .dl-link svg { flex: none; color: var(--ink); }
 .dl-link b { color: var(--ink); font: 500 12.5px var(--mono); }
