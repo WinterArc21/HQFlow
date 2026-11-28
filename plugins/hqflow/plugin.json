@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "hqflow",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Map repository workflows into an interactive, source-cited canvas in ChatGPT.",
   "author": { "name": "WinterArc21" },
   "repository": "https://github.com/WinterArc21/HQFlow",
